@@ -324,6 +324,29 @@ type CardNavigable interface {
 	SetCardNavigationHandler(h CardNavigationHandler)
 }
 
+// Localizer returns the user-facing text for key in the engine's current
+// language.
+type Localizer func(key MsgKey) string
+
+// LocalizerAware is an optional interface for platforms that show
+// user-facing text of their own (toasts, inline notices). The engine hands
+// them its localizer so that text follows the configured language.
+type LocalizerAware interface {
+	SetLocalizer(l Localizer)
+}
+
+// AskQuestionLiveCheck reports whether an AskUserQuestion option click
+// (action "askq:...") for sessionKey would still answer a waiting question.
+type AskQuestionLiveCheck func(sessionKey, action string) bool
+
+// AskQuestionStateAware is an optional interface for platforms that render
+// the answered state of an AskUserQuestion card themselves when an option
+// is clicked. Checking first lets them leave a stale card alone instead of
+// showing an answer the agent never received.
+type AskQuestionStateAware interface {
+	SetAskQuestionLiveCheck(c AskQuestionLiveCheck)
+}
+
 // CardRefresher is an optional interface for platforms that can update a
 // previously rendered card in-place after the original callback has returned.
 // This is used when async operations (e.g. delete-mode deletion) need to
@@ -388,12 +411,6 @@ type AgentSession interface {
 	Alive() bool
 	// Close terminates the session and its underlying process.
 	Close() error
-}
-
-// AgentSessionSteerer is an optional capability for adding guidance to the
-// currently active turn without starting a separate turn.
-type AgentSessionSteerer interface {
-	Steer(prompt string) error
 }
 
 // PermissionResult represents the user's decision on a permission request.
