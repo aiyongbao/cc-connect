@@ -581,9 +581,7 @@ type interactiveState struct {
 	lastRecallProbeAt        time.Time
 	recallProbeInFlight      bool
 	workspaceDir             string
-	ccSessionKey             string
 	agent                    Agent
-	planSetupFailed          bool // immutable startup result; never invalidates the saved conversation
 	mu                       sync.Mutex
 	stopCh                   chan struct{}
 	stopped                  bool
@@ -4276,11 +4274,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	defer stopRecallMonitor()
 
 	if as == nil {
-		if state.planSetupFailed {
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTimelinePlanUnavailable))
-		} else {
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
-		}
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
 		return
 	}
 	applyInitialMessageContext(state, msg)
@@ -4572,9 +4566,6 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// If wantID is empty (/new, cleared session) but the process already has
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
 		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
-		if interactiveSessionNeedsRefresh(state.agentSession, p, replyCtx, e.display.CardMode) {
-			needRecycle = true
-		}
 		if !needRecycle {
 			state.mu.Lock()
 			state.busySession = session
@@ -4592,8 +4583,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// Close synchronously to prevent race condition where old agent
 		// continues outputting while new agent starts (issue #327).
 		e.closeAgentSessionWithTimeout(sessionKey, state.agentSession, state.platform, state.replyCtx)
-		// Retain this stopped placeholder until replacement so its queued
-		// messages can be adopted even when a display-scope change recycles it.
+		delete(e.interactiveStates, sessionKey)
 		ok = false // prevent reading stale settings below
 	}
 
@@ -4691,16 +4681,11 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	startCtx := e.ctx
-	if timelineProgressEnabled(p, replyCtx, e.display.CardMode) {
-		startCtx = WithBusinessPlanning(startCtx)
-	}
-	agentSession, err := agent.StartSession(startCtx, startSessionID)
+	agentSession, err := agent.StartSession(e.ctx, startSessionID)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
-		var planningSetupErr *BusinessPlanSetupError
-		if startSessionID != "" && !errors.As(err, &planningSetupErr) {
+		if startSessionID != "" {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
@@ -4710,7 +4695,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			sessions.Save()
 			startAt = time.Now()
 			isResume = false
-			agentSession, err = agent.StartSession(startCtx, "")
+			agentSession, err = agent.StartSession(e.ctx, "")
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -4726,7 +4711,6 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 				Error:      fmt.Sprintf("failed to start session: %v", err),
 			})
 			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session}
-			newState.planSetupFailed = errors.As(err, &planningSetupErr)
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
@@ -4765,7 +4749,6 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 
 	newState := &interactiveState{
 		agentSession:          agentSession,
-		ccSessionKey:          ccKey,
 		initialContextPending: !isResume,
 		busySession:           session,
 		platform:              p,
@@ -5822,12 +5805,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				p := state.platform
 				state.mu.Unlock()
-				var planningErr *BusinessPlanSetupError
-				if errors.As(err, &planningErr) {
-					e.send(p, replyCtx, e.i18n.T(MsgTimelinePlanUnavailable))
-				} else {
-					e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
-				}
+				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
 				return
 			}
 			continue
@@ -6552,15 +6530,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// tasks have drained. Finalizing the timeline before that check leaves
 			// later background thoughts/tools to the platform's fallback progress
 			// writer, which can create a second legacy card in timeline mode.
-			planBlocked := false
-			if reporter, ok := agentSession.(BusinessPlanBlockReporter); ok {
-				planBlocked = reporter.BusinessPlanBlocked()
-			}
-			if planBlocked {
-				timeline.Finalize(ProgressCardStatePaused)
-			} else {
-				timeline.Finalize(ProgressCardStateCompleted)
-			}
+			timeline.Finalize(ProgressCardStateCompleted)
 			cp.Finalize(ProgressCardStateCompleted)
 			// Use agentSession.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
@@ -6620,9 +6590,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			}
 
-			if planBlocked {
-				fullResponse = e.i18n.T(MsgTimelinePlanBlocked)
-			}
 			// Strip any agent-self-reported "[ctx: ~XX%]" marker so it does not
 			// leak into the delivered text. The on-screen ctx indicator is now
 			// rendered exclusively in the reply footer.
@@ -7040,13 +7007,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if len(state.pendingMessages) > 0 {
 				queued := state.pendingMessages[0]
-				if interactiveSessionNeedsRefresh(agentSession, queued.platform, queued.replyCtx, e.display.CardMode) {
-					state.mu.Unlock()
-					if pendingSend != nil {
-						<-pendingSend
-					}
-					return
-				}
 				state.pendingMessages = state.pendingMessages[1:]
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
@@ -7411,21 +7371,6 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		queued := state.pendingMessages[0]
-		if interactiveSessionNeedsRefresh(state.agentSession, queued.platform, queued.replyCtx, e.display.CardMode) {
-			agent, workspaceDir, ccKey := state.agent, state.workspaceDir, state.ccSessionKey
-			state.mu.Unlock()
-			state = e.getOrCreateInteractiveStateWith(sessionKey, queued.platform, queued.replyCtx, session, sessions, agent, ccKey)
-			state.mu.Lock()
-			state.workspaceDir = workspaceDir
-			if state.agentSession == nil {
-				state.mu.Unlock()
-				e.notifyDroppedQueuedMessages(state, errors.New(e.i18n.T(MsgTimelinePlanUnavailable)))
-				session.Unlock(lockGen)
-				return true
-			}
-			state.mu.Unlock()
-			continue
-		}
 		state.pendingMessages = state.pendingMessages[1:]
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
@@ -7447,8 +7392,6 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return false
 		}
 
-		e.cancelAgentSessionIdleClose(state)
-		e.stopUnsolicitedReader(state)
 		drainEvents(as.Events())
 
 		session.AddHistory("user", queued.content)
@@ -7470,14 +7413,6 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		slog.Info("processing queued message", "session", sessionKey)
 		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, time.Now(), stopTyping, sendDone, queued.replyCtx, lockGen)
-		state.mu.Lock()
-		alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
-		workspaceDir := state.workspaceDir
-		state.mu.Unlock()
-		if alive {
-			e.startUnsolicitedReader(state, session, sessions, sessionKey, workspaceDir)
-			e.scheduleAgentSessionIdleClose(sessionKey, state)
-		}
 	}
 }
 
